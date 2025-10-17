@@ -1,0 +1,1006 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>COP Monitor Pro — Wii Balance Board</title>
+  <meta name="description" content="Sistema profesional de evaluación del Centro de Presión (COP) con Wii Balance Board.">
+  <!-- Tailwind CDN (no build step needed) -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    /* Fallback monospace for numeric readouts */
+    .num { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; }
+    canvas { image-rendering: crisp-edges; }
+    /* Simple modal */
+    .modal-bg { background: rgba(2, 6, 23, 0.75); }
+  </style>
+</head>
+<body class="min-h-screen bg-gradient-to-br from-slate-900 via-blue-900 to-slate-900 text-white">
+  <div id="root"></div>
+
+  <!-- React 18 + ReactDOM UMD -->
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+  <!-- Babel for in-browser JSX transform -->
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+  <script type="text/babel">
+    const { useState, useEffect, useRef } = React;
+
+    function WiiBalanceBoardApp() {
+      // Estados principales
+      const [isConnected, setIsConnected] = useState(false);
+      const [isRecording, setIsRecording] = useState(false);
+      const [device, setDevice] = useState(null);
+      const [characteristic, setCharacteristic] = useState(null);
+      const [copData, setCopData] = useState({ x: 0, y: 0 });
+      const [forceData, setForceData] = useState({ tl: 0, tr: 0, bl: 0, br: 0 });
+      const [copHistory, setCopHistory] = useState([]);
+      const [recordingData, setRecordingData] = useState([]);
+      const [totalWeight, setTotalWeight] = useState(0);
+      const [connectionStatus, setConnectionStatus] = useState('disconnected');
+      const [bluetoothSupported, setBluetoothSupported] = useState(true);
+      const [errorMessage, setErrorMessage] = useState('');
+      const [isCalibrated, setIsCalibrated] = useState(false);
+      const [calibrationData, setCalibrationData] = useState({
+        tl: { offset: 8000, scale: 68.05 },
+        tr: { offset: 8000, scale: 68.05 },
+        bl: { offset: 8000, scale: 68.05 },
+        br: { offset: 8000, scale: 68.05 }
+      });
+
+      const [testMode, setTestMode] = useState(null); // 'eyes-open' | 'eyes-closed'
+      const [testDuration, setTestDuration] = useState(30);
+      const [testTimeRemaining, setTestTimeRemaining] = useState(null);
+      const [completedTests, setCompletedTests] = useState([]);
+      const [showAnalysis, setShowAnalysis] = useState(false);
+      const [patients, setPatients] = useState([]);
+      const [currentPatient, setCurrentPatient] = useState(null);
+      const [showPatientModal, setShowPatientModal] = useState(false);
+
+      const canvasRef = useRef(null);
+      const animationRef = useRef(null);
+      const dataBufferRef = useRef([]);
+
+      // Dimensiones WBB (cm)
+      const BOARD_WIDTH = 43.0;
+      const BOARD_LENGTH = 51.0;
+
+      // UUIDs (placeholders) — Web Bluetooth BLE; la WBB real usa Bluetooth Classic (no soportado por Web Bluetooth).
+      const WII_BALANCE_BOARD = {
+        SERVICE_UUID: '0000180f-0000-1000-8000-00805f9b34fb',        // Battery Service (ejemplo/placeholder)
+        CHARACTERISTIC_UUID: '00002a19-0000-1000-8000-00805f9b34fb', // Battery Level (ejemplo/placeholder)
+        DEVICE_NAMES: ['Nintendo RVL-WBC-01','Nintendo RVL-WBC','Nintendo']
+      };
+
+      // Cargar soporte y pacientes
+      useEffect(() => {
+        checkBluetoothSupport();
+        loadPatientsFromStorage();
+      }, []);
+
+      // Gestor de almacenamiento de pacientes
+      const loadPatientsFromStorage = () => {
+        const stored = sessionStorage.getItem('cop_patients');
+        if (stored) {
+          try { setPatients(JSON.parse(stored)); } 
+          catch (e) { console.error('Error cargando pacientes:', e); }
+        }
+      };
+      const savePatientsToStorage = (patientsData) => {
+        sessionStorage.setItem('cop_patients', JSON.stringify(patientsData));
+      };
+      const createPatient = (patientData) => {
+        const newPatient = {
+          id: Date.now().toString(),
+          ...patientData,
+          sessions: [],
+          createdAt: new Date().toISOString()
+        };
+        const updated = [...patients, newPatient];
+        setPatients(updated);
+        savePatientsToStorage(updated);
+        setCurrentPatient(newPatient);
+        setShowPatientModal(false);
+        return newPatient;
+      };
+      const selectPatient = (patientId) => {
+        const p = patients.find(x => x.id === patientId);
+        if (p) {
+          setCurrentPatient(p);
+          setCompletedTests([]);
+        }
+      };
+      const savePatientSession = () => {
+        if (!currentPatient || completedTests.length === 0) {
+          alert('Debes tener un paciente seleccionado y pruebas completadas');
+          return;
+        }
+        const session = {
+          id: Date.now().toString(),
+          date: new Date().toISOString(),
+          tests: completedTests,
+          romberg: calculateRombergQuotient()
+        };
+        const updated = patients.map(p => {
+          if (p.id === currentPatient.id) {
+            return { ...p, sessions: [...(p.sessions || []), session] };
+          }
+          return p;
+        });
+        setPatients(updated);
+        savePatientsToStorage(updated);
+        setCurrentPatient(updated.find(p => p.id === currentPatient.id));
+        alert('✅ Sesión guardada exitosamente');
+        setCompletedTests([]);
+      };
+
+      // Bluetooth
+      const checkBluetoothSupport = async () => {
+        if (!navigator.bluetooth) {
+          setBluetoothSupported(false);
+          setErrorMessage('Bluetooth no soportado en este navegador. Usa Chrome o Edge en Android/Windows/macOS.');
+          return false;
+        }
+        try {
+          const availability = await navigator.bluetooth.getAvailability();
+          setBluetoothSupported(availability);
+          if (!availability) setErrorMessage('Bluetooth no está disponible en este dispositivo.');
+          return availability;
+        } catch (err) {
+          console.error('Disponibilidad BT:', err);
+          setBluetoothSupported(false);
+          return false;
+        }
+      };
+
+      const calibrateValue = (rawValue, sensor) => {
+        const cal = calibrationData[sensor];
+        const calibrated = (rawValue - cal.offset) / cal.scale;
+        return Math.max(0, calibrated);
+      };
+
+      const handleWiiData = (event) => {
+        try {
+          const value = event.target.value; // DataView
+          // 4 sensores (2 bytes c/u)
+          const tlRaw = value.getUint16(0, true);
+          const trRaw = value.getUint16(2, true);
+          const blRaw = value.getUint16(4, true);
+          const brRaw = value.getUint16(6, true);
+
+          const tl = calibrateValue(tlRaw, 'tl');
+          const tr = calibrateValue(trRaw, 'tr');
+          const bl = calibrateValue(blRaw, 'bl');
+          const br = calibrateValue(brRaw, 'br');
+
+          dataBufferRef.current.push({ tl, tr, bl, br });
+          if (dataBufferRef.current.length > 5) dataBufferRef.current.shift();
+
+          const avg = dataBufferRef.current.reduce((acc, c) => ({
+            tl: acc.tl + c.tl, tr: acc.tr + c.tr, bl: acc.bl + c.bl, br: acc.br + c.br
+          }), { tl: 0, tr: 0, bl: 0, br: 0 });
+          const n = dataBufferRef.current.length;
+          const smoothed = { tl: avg.tl/n, tr: avg.tr/n, bl: avg.bl/n, br: avg.br/n };
+
+          updateCopData(smoothed.tl, smoothed.tr, smoothed.bl, smoothed.br);
+        } catch (err) {
+          console.error('Error procesando datos:', err);
+        }
+      };
+
+      const updateCopData = (tl, tr, bl, br) => {
+        const total = tl + tr + bl + br;
+        if (total < 1) return; // sin peso
+
+        const copX = ((tr + br - tl - bl) / total) * (BOARD_WIDTH / 2);
+        const copY = ((tl + tr - bl - br) / total) * (BOARD_LENGTH / 2);
+
+        setForceData({ tl, tr, bl, br });
+        setTotalWeight(total);
+        setCopData({ x: copX, y: copY });
+
+        const timestamp = Date.now();
+        const newPoint = { x: copX, y: copY, time: timestamp };
+        setCopHistory(prev => [...prev.slice(-149), newPoint]);
+
+        if (isRecording) {
+          setRecordingData(prev => [...prev, {
+            timestamp, copX, copY, tl, tr, bl, br, totalWeight: total
+          }]);
+        }
+      };
+
+      const connectToWiiBoard = async () => {
+        setErrorMessage('');
+        setConnectionStatus('connecting');
+        try {
+          const supported = await checkBluetoothSupport();
+          if (!supported) { setConnectionStatus('error'); return; }
+
+          const dev = await navigator.bluetooth.requestDevice({
+            filters: [{ namePrefix: 'Nintendo' }],
+            optionalServices: [WII_BALANCE_BOARD.SERVICE_UUID]
+          });
+
+          setConnectionStatus('pairing');
+          const server = await dev.gatt.connect();
+          setConnectionStatus('discovering');
+          const service = await server.getPrimaryService(WII_BALANCE_BOARD.SERVICE_UUID);
+          const charac = await service.getCharacteristic(WII_BALANCE_BOARD.CHARACTERISTIC_UUID);
+          setConnectionStatus('subscribing');
+          await charac.startNotifications();
+          charac.addEventListener('characteristicvaluechanged', handleWiiData);
+
+          dev.addEventListener('gattserverdisconnected', handleDisconnection);
+
+          setDevice(dev);
+          setCharacteristic(charac);
+          setIsConnected(true);
+          setConnectionStatus('connected');
+          setErrorMessage('');
+          dataBufferRef.current = [];
+
+          setTimeout(() => {
+            alert('✅ Conectado. Sube a la tabla y comienza a medir.');
+          }, 300);
+        } catch (error) {
+          console.error('Error en la conexión:', error);
+          setConnectionStatus('error');
+          let msg = 'Error al conectar: ';
+          if (error.name === 'NotFoundError') msg += 'No se encontró la Wii Balance Board.';
+          else if (error.name === 'SecurityError') msg += 'Permiso BT denegado.';
+          else if (error.name === 'NetworkError') msg += 'Error de conexión (rango o batería).';
+          else if (error.name === 'NotSupportedError') msg += 'Web Bluetooth no está soportado.';
+          else msg += (error.message || 'desconocido');
+          setErrorMessage(msg);
+          setIsConnected(false);
+        }
+      };
+
+      const handleDisconnection = () => {
+        console.log('Dispositivo desconectado');
+        setIsConnected(false);
+        setConnectionStatus('disconnected');
+        setErrorMessage('La Wii Balance Board se ha desconectado.');
+        if (characteristic) {
+          try { characteristic.removeEventListener('characteristicvaluechanged', handleWiiData); } catch {}
+        }
+        setDevice(null);
+        setCharacteristic(null);
+        dataBufferRef.current = [];
+      };
+
+      const disconnect = async () => {
+        try {
+          if (device && device.gatt.connected) await device.gatt.disconnect();
+          if (characteristic) {
+            try { characteristic.removeEventListener('characteristicvaluechanged', handleWiiData); } catch {}
+          }
+          setIsConnected(false);
+          setIsRecording(false);
+          setConnectionStatus('disconnected');
+          setDevice(null);
+          setCharacteristic(null);
+          setCopHistory([]);
+          setRecordingData([]);
+          dataBufferRef.current = [];
+          setErrorMessage('');
+        } catch (e) {
+          console.error('Error al desconectar:', e);
+        }
+      };
+
+      const calibrate = () => {
+        if (!isConnected) { alert('Debes estar conectado para calibrar'); return; }
+        if (totalWeight > 1) { alert('⚠️ Quita cualquier peso de la tabla antes de calibrar'); return; }
+        setCalibrationData({
+          tl: { offset: forceData.tl * calibrationData.tl.scale + calibrationData.tl.offset, scale: calibrationData.tl.scale },
+          tr: { offset: forceData.tr * calibrationData.tr.scale + calibrationData.tr.offset, scale: calibrationData.tr.scale },
+          bl: { offset: forceData.bl * calibrationData.bl.scale + calibrationData.bl.offset, scale: calibrationData.bl.scale },
+          br: { offset: forceData.br * calibrationData.br.scale + calibrationData.br.offset, scale: calibrationData.br.scale }
+        });
+        setIsCalibrated(true);
+        alert('✅ Calibración completada.');
+      };
+
+      const toggleRecording = () => {
+        if (!isConnected) { alert('Debes estar conectado para grabar'); return; }
+        if (!isRecording) { setRecordingData([]); setCopHistory([]); }
+        setIsRecording(v => !v);
+      };
+
+      const exportData = () => {
+        if (recordingData.length === 0) { alert('No hay datos para exportar'); return; }
+        const csv = [
+          'Timestamp,COP_X(cm),COP_Y(cm),TopLeft(kg),TopRight(kg),BottomLeft(kg),BottomRight(kg),TotalWeight(kg)',
+          ...recordingData.map(d => `${d.timestamp},${d.copX.toFixed(2)},${d.copY.toFixed(2)},${d.tl.toFixed(2)},${d.tr.toFixed(2)},${d.bl.toFixed(2)},${d.br.toFixed(2)},${d.totalWeight.toFixed(2)}`)
+        ].join('\\n');
+        const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = \`cop_data_\${new Date().toISOString().slice(0,19).replace(/:/g,'-')}.csv\`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+        alert(\`✅ Datos exportados (\${recordingData.length} muestras)\`);
+      };
+
+      // Métricas de balance a partir de copHistory (para panel rápido)
+      const calculateSway = () => {
+        if (copHistory.length < 2) return { distance: 0, area: 0, avgVelocity: 0 };
+        let totalDistance = 0;
+        for (let i = 1; i < copHistory.length; i++) {
+          const dx = copHistory[i].x - copHistory[i - 1].x;
+          const dy = copHistory[i].y - copHistory[i - 1].y;
+          totalDistance += Math.sqrt(dx*dx + dy*dy);
+        }
+        const xs = copHistory.map(p => p.x);
+        const ys = copHistory.map(p => p.y);
+        const area = (Math.max(...xs) - Math.min(...xs)) * (Math.max(...ys) - Math.min(...ys));
+        const timeDiff = (copHistory[copHistory.length - 1].time - copHistory[0].time) / 1000;
+        const avgVelocity = timeDiff > 0 ? totalDistance / timeDiff : 0;
+        return { distance: totalDistance, area, avgVelocity };
+      };
+
+      // Análisis estadístico avanzado sobre recordingData
+      const calculateAdvancedMetrics = (data) => {
+        if (!data || data.length < 10) return null;
+        const x = data.map(p => p.copX);
+        const y = data.map(p => p.copY);
+        const mean = (arr) => arr.reduce((a,b)=>a+b,0)/arr.length;
+        const meanX = mean(x), meanY = mean(y);
+        const std = (arr, m) => Math.sqrt(arr.reduce((s,n)=>s + Math.pow(n-m,2), 0) / arr.length);
+        const stdX = std(x, meanX), stdY = std(y, meanY);
+        const rms = (arr) => Math.sqrt(arr.reduce((s,n)=>s + n*n, 0)/arr.length);
+        const rmsX = rms(x), rmsY = rms(y);
+        const rmsTotal = Math.sqrt(rmsX*rmsX + rmsY*rmsY);
+        const rangeX = Math.max(...x) - Math.min(...x);
+        const rangeY = Math.max(...y) - Math.min(...y);
+
+        let totalDistance = 0;
+        const velocities = [];
+        for (let i=1; i<data.length; i++) {
+          const dx = data[i].copX - data[i-1].copX;
+          const dy = data[i].copY - data[i-1].copY;
+          const dist = Math.sqrt(dx*dx + dy*dy);
+          const dt = (data[i].timestamp - data[i-1].timestamp)/1000;
+          totalDistance += dist;
+          if (dt > 0) velocities.push(dist/dt);
+        }
+        const avgVelocity = velocities.reduce((a,b)=>a+b,0)/velocities.length;
+        const maxVelocity = Math.max(...velocities);
+        const area95 = Math.PI * 2.4477 * stdX * stdY;
+
+        const duration = (data[data.length - 1].timestamp - data[0].timestamp) / 1000;
+        const samplingRate = data.length / Math.max(0.001, duration);
+
+        const entropy = (vals) => {
+          const bins = 20;
+          const min = Math.min(...vals), max = Math.max(...vals);
+          const binSize = Math.max(1e-6, (max-min)/bins);
+          const hist = new Array(bins).fill(0);
+          vals.forEach(v => {
+            const idx = Math.min(Math.floor((v-min)/binSize), bins-1);
+            hist[idx]++;
+          });
+          const probs = hist.map(c => c/vals.length).filter(p => p>0);
+          return -probs.reduce((s,p)=>s + p*Math.log2(p), 0);
+        };
+        const entropyX = entropy(x), entropyY = entropy(y);
+        const entropyTotal = (entropyX + entropyY)/2;
+
+        const fractalDim = (() => {
+          const n = data.length;
+          if (n < 4) return 0;
+          let logSumDist = 0;
+          for (let i=1; i<n; i++) {
+            const dx = data[i].copX - data[i-1].copX;
+            const dy = data[i].copY - data[i-1].copY;
+            const d = Math.sqrt(dx*dx + dy*dy);
+            if (d > 0) logSumDist += Math.log(d);
+          }
+          const avgLogDist = logSumDist/(n-1);
+          const logN = Math.log(n);
+          return logN > 0 ? 1 + (avgLogDist/logN) : 0;
+        })();
+
+        return {
+          meanX, meanY, stdX, stdY, rmsX, rmsY, rmsTotal,
+          rangeX, rangeY, totalDistance, avgVelocity, maxVelocity,
+          area95, entropyX, entropyY, entropyTotal, fractalDim,
+          duration, sampleCount: data.length, samplingRate
+        };
+      };
+
+      const calculateFallRisk = (metrics, testType) => {
+        if (!metrics) return null;
+        const thresholds = {
+          eyesOpen: {
+            totalDistance: { low: 40, high: 60 },
+            area95: { low: 3, high: 6 },
+            avgVelocity: { low: 1.5, high: 2.5 },
+            rmsTotal: { low: 0.8, high: 1.5 },
+            entropyTotal: { low: 3.0, high: 4.0 },
+            rangeX: { low: 2.0, high: 3.5 },
+            rangeY: { low: 2.5, high: 4.0 }
+          },
+          eyesClosed: {
+            totalDistance: { low: 60, high: 100 },
+            area95: { low: 5, high: 10 },
+            avgVelocity: { low: 2.0, high: 3.5 },
+            rmsTotal: { low: 1.2, high: 2.2 },
+            entropyTotal: { low: 3.5, high: 4.5 },
+            rangeX: { low: 3.0, high: 5.0 },
+            rangeY: { low: 3.5, high: 5.5 }
+          }
+        };
+        const ref = thresholds[testType] || thresholds.eyesOpen;
+        let score = 0; const factors = [];
+        const push = (cond, pts, name, value, risk='medio') => { if (cond) { score += pts; factors.push({ name, value, risk }); } };
+
+        push(metrics.totalDistance > ref.totalDistance.high, 15, 'Distancia excesiva', metrics.totalDistance.toFixed(1), 'alto');
+        push(metrics.totalDistance > ref.totalDistance.low && metrics.totalDistance <= ref.totalDistance.high, 8, 'Distancia moderada', metrics.totalDistance.toFixed(1));
+
+        push(metrics.area95 > ref.area95.high, 15, 'Área de oscilación alta', metrics.area95.toFixed(2), 'alto');
+        push(metrics.area95 > ref.area95.low && metrics.area95 <= ref.area95.high, 7, 'Área de oscilación moderada', metrics.area95.toFixed(2));
+
+        push(metrics.avgVelocity > ref.avgVelocity.high, 12, 'Velocidad COP alta', metrics.avgVelocity.toFixed(2), 'alto');
+        push(metrics.avgVelocity > ref.avgVelocity.low && metrics.avgVelocity <= ref.avgVelocity.high, 6, 'Velocidad COP moderada', metrics.avgVelocity.toFixed(2));
+
+        push(metrics.rmsTotal > ref.rmsTotal.high, 10, 'Desplazamiento RMS alto', metrics.rmsTotal.toFixed(2), 'alto');
+        push(metrics.rmsTotal > ref.rmsTotal.low && metrics.rmsTotal <= ref.rmsTotal.high, 5, 'Desplazamiento RMS moderado', metrics.rmsTotal.toFixed(2));
+
+        push(metrics.entropyTotal < ref.entropyTotal.low, 13, 'Entropía baja (rigidez)', metrics.entropyTotal.toFixed(2), 'alto');
+        push(metrics.entropyTotal > ref.entropyTotal.high, 13, 'Entropía alta (caos)', metrics.entropyTotal.toFixed(2), 'alto');
+
+        push(metrics.rangeX > ref.rangeX.high || metrics.rangeY > ref.rangeY.high, 10, 'Rango excesivo', \`X:\${metrics.rangeX.toFixed(1)} Y:\${metrics.rangeY.toFixed(1)}\`, 'alto');
+        push(metrics.fractalDim > 1.6, 8, 'Trayectoria compleja', metrics.fractalDim.toFixed(2));
+        push(metrics.maxVelocity > ref.avgVelocity.high * 3, 7, 'Correcciones bruscas', metrics.maxVelocity.toFixed(2));
+
+        let classification = '', recommendation = '', color = '';
+        if (score < 30) { classification = 'Bajo Riesgo'; recommendation = 'Control postural normal. Mantener actividad física.'; color = 'green'; }
+        else if (score < 50) { classification = 'Riesgo Leve'; recommendation = 'Ejercicios de equilibrio preventivos.'; color = 'yellow'; }
+        else if (score < 70) { classification = 'Riesgo Moderado'; recommendation = 'Evaluación profesional y programa de ejercicios.'; color = 'orange'; }
+        else { classification = 'Alto Riesgo'; recommendation = 'Consulta profesional urgente.'; color = 'red'; }
+
+        return { score, classification, recommendation, color, factors, metrics };
+      };
+
+      const calculateRombergQuotient = () => {
+        const eo = completedTests.find(t => t.type === 'eyes-open');
+        const ec = completedTests.find(t => t.type === 'eyes-closed');
+        if (!eo || !ec) return null;
+        const rom = {
+          distanceQuotient: ec.metrics.totalDistance / eo.metrics.totalDistance,
+          areaQuotient: ec.metrics.area95 / eo.metrics.area95,
+          velocityQuotient: ec.metrics.avgVelocity / eo.metrics.avgVelocity,
+          rmsQuotient: ec.metrics.rmsTotal / eo.metrics.rmsTotal
+        };
+        const avg = (rom.distanceQuotient + rom.areaQuotient + rom.velocityQuotient + rom.rmsQuotient)/4;
+        let interpretation = ''; let additionalRisk = 0;
+        if (avg > 2.5) { interpretation = 'Dependencia visual excesiva.'; additionalRisk = 15; }
+        else if (avg < 1.2) { interpretation = 'Posible alteración vestibular.'; additionalRisk = 12; }
+        else { interpretation = 'Integración sensorial normal.'; }
+        return { ...rom, avgQuotient: avg, interpretation, additionalRisk };
+      };
+
+      const startTest = (type) => {
+        if (!isConnected) { alert('Debes estar conectado'); return; }
+        if (totalWeight < 10) { alert('Sube a la tabla antes de iniciar'); return; }
+        setTestMode(type);
+        setTestTimeRemaining(testDuration);
+        setRecordingData([]);
+        setCopHistory([]);
+        setIsRecording(true);
+      };
+
+      // Temporizador de prueba
+      useEffect(() => {
+        if (!testMode || testTimeRemaining == null) return;
+        if (testTimeRemaining > 0) {
+          const t = setTimeout(() => setTestTimeRemaining(v => v - 1), 1000);
+          return () => clearTimeout(t);
+        } else {
+          finishTest();
+        }
+      }, [testMode, testTimeRemaining]);
+
+      const finishTest = () => {
+        setIsRecording(false);
+        const metrics = calculateAdvancedMetrics(recordingData);
+        const risk = calculateFallRisk(metrics, testMode);
+        const testResult = {
+          type: testMode,
+          timestamp: Date.now(),
+          duration: testDuration,
+          data: recordingData,
+          metrics,
+          risk
+        };
+        setCompletedTests(prev => [...prev, testResult]);
+        setTestMode(null);
+        setTestTimeRemaining(null);
+        setShowAnalysis(true);
+        alert(\`✅ Prueba completada: \${testMode === 'eyes-open' ? 'Ojos Abiertos' : 'Ojos Cerrados'}\\nRiesgo: \${risk?.classification || 'N/A'}\`);
+      };
+
+      const cancelTest = () => {
+        setTestMode(null);
+        setTestTimeRemaining(null);
+        setIsRecording(false);
+        setRecordingData([]);
+        setCopHistory([]);
+      };
+
+      const generatePDFReport = () => {
+        if (!currentPatient || completedTests.length === 0) {
+          alert('Necesitas un paciente y pruebas completadas');
+          return;
+        }
+        const romberg = calculateRombergQuotient();
+        let html = \`<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Informe - \${currentPatient.name}</title>
+        <style>
+          body { font-family: Arial, sans-serif; margin: 32px; color: #333; }
+          h1,h2 { color: #1e40af; }
+          .sec { margin-bottom: 24px; }
+          .box { background: #f1f5f9; padding: 12px; border-radius: 8px; }
+          .grid { display: grid; grid-template-columns: repeat(3,1fr); gap: 12px; }
+          .metric { background: #f8fafc; padding: 10px; border-left: 4px solid #3b82f6; border-radius: 6px; }
+          .risk { font-size: 40px; font-weight: bold; text-align: center; }
+          .low{color:#10b981}.mild{color:#eab308}.mod{color:#f97316}.high{color:#ef4444}
+          table { width:100%; border-collapse: collapse; margin-top: 10px; }
+          td,th { border-bottom: 1px solid #e2e8f0; padding: 8px; text-align: left; }
+          .warn { background:#fef2f2; padding:12px; border-left:4px solid #ef4444; border-radius:6px; }
+        </style></head><body>
+        <h1>📊 Informe de Evaluación Postural y Riesgo de Caída</h1>
+        <p>Generado: \${new Date().toLocaleString('es-ES')}</p>
+        <div class="sec box">
+          <h2>Paciente</h2>
+          <div><b>Nombre:</b> \${currentPatient.name}</div>
+          <div><b>Edad:</b> \${currentPatient.age} años</div>
+          <div><b>Género:</b> \${currentPatient.gender || 'No especificado'}</div>
+          <div><b>ID:</b> \${currentPatient.id}</div>
+          <div><b>Registro:</b> \${new Date(currentPatient.createdAt).toLocaleDateString('es-ES')}</div>
+          \${currentPatient.notes ? \`<div><b>Notas:</b> \${currentPatient.notes}</div>\` : ''}
+        </div>\`;
+
+        completedTests.forEach(test => {
+          const colorClass = test.risk?.color === 'green' ? 'low' : test.risk?.color === 'yellow' ? 'mild' : test.risk?.color === 'orange' ? 'mod' : 'high';
+          html += \`<div class="sec">
+            <h2>\${test.type === 'eyes-open' ? '👁️ Ojos Abiertos' : '🙈 Ojos Cerrados'}</h2>
+            <div class="risk \${colorClass}">\${test.risk?.score ?? 0}/100 — \${test.risk?.classification ?? 'N/A'}</div>
+            <div class="box"><b>Recomendación:</b> \${test.risk?.recommendation ?? ''}</div>
+            <div class="grid">
+              <div class="metric"><div>Distancia Total</div><b>\${test.metrics.totalDistance.toFixed(2)} cm</b></div>
+              <div class="metric"><div>Área 95%</div><b>\${test.metrics.area95.toFixed(2)} cm²</b></div>
+              <div class="metric"><div>Velocidad Media</div><b>\${test.metrics.avgVelocity.toFixed(2)} cm/s</b></div>
+              <div class="metric"><div>RMS Total</div><b>\${test.metrics.rmsTotal.toFixed(2)} cm</b></div>
+              <div class="metric"><div>Entropía Total</div><b>\${test.metrics.entropyTotal.toFixed(3)} bits</b></div>
+              <div class="metric"><div>Dimensión Fractal</div><b>\${test.metrics.fractalDim.toFixed(3)}</b></div>
+            </div>
+            <h3>Factores de Riesgo</h3>
+            <ul>\${(test.risk?.factors || []).map(f => \`<li><b>\${f.name}:</b> \${f.value}</li>\`).join('')}</ul>
+          </div>\`;
+        });
+
+        if (romberg) {
+          html += \`<div class="sec box">
+            <h2>🔬 Índice de Romberg</h2>
+            <div class="grid">
+              <div class="metric"><div>Cociente Promedio</div><b>\${romberg.avgQuotient.toFixed(2)}</b><div>Normal 1.5–2.5</div></div>
+              <div class="metric"><div>Cociente Distancia</div><b>\${romberg.distanceQuotient.toFixed(2)}</b></div>
+              <div class="metric"><div>Cociente Área</div><b>\${romberg.areaQuotient.toFixed(2)}</b></div>
+            </div>
+            <div class="mt-2"><b>Interpretación:</b> \${romberg.interpretation}</div>
+          </div>\`;
+        }
+
+        html += \`<div class="warn"><b>Aviso:</b> Screening, no diagnóstico. Interpretar por profesional de salud calificado.</div>
+        </body></html>\`;
+
+        const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = \`Informe_\${currentPatient.name.replace(/\\s+/g,'_')}_\${new Date().toISOString().slice(0,10)}.html\`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+        alert('✅ Informe HTML generado. Ábrelo y guarda como PDF desde el navegador.');
+      };
+
+      // Dibujo principal en Canvas
+      useEffect(() => {
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        const ctx = canvas.getContext('2d');
+        const width = canvas.width, height = canvas.height;
+
+        const draw = () => {
+          ctx.clearRect(0,0,width,height);
+          // Fondo
+          ctx.fillStyle = '#0b1220';
+          ctx.fillRect(0,0,width,height);
+
+          // Grid
+          ctx.strokeStyle = '#334155';
+          ctx.lineWidth = 1;
+          for (let i=0; i<=10; i++) {
+            ctx.beginPath();
+            ctx.moveTo((width/10)*i, 0); ctx.lineTo((width/10)*i, height); ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(0, (height/10)*i); ctx.lineTo(width, (height/10)*i); ctx.stroke();
+          }
+
+          // Ejes
+          ctx.strokeStyle = '#475569';
+          ctx.lineWidth = 2;
+          ctx.beginPath(); ctx.moveTo(width/2, 0); ctx.lineTo(width/2, height); ctx.stroke();
+          ctx.beginPath(); ctx.moveTo(0, height/2); ctx.lineTo(width, height/2); ctx.stroke();
+
+          // Trayectoria
+          if (copHistory.length > 1) {
+            ctx.strokeStyle = '#3b82f6';
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            copHistory.forEach((p, idx) => {
+              const x = (p.x/BOARD_WIDTH)*width + width/2;
+              const y = height/2 - (p.y/BOARD_LENGTH)*height;
+              if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+            });
+            ctx.stroke();
+          }
+
+          // Punto actual
+          if (isConnected && totalWeight > 1) {
+            const x = (copData.x/BOARD_WIDTH)*width + width/2;
+            const y = height/2 - (copData.y/BOARD_LENGTH)*height;
+            const pulse = Math.sin(Date.now()/200) * 3 + 15;
+            ctx.beginPath(); ctx.arc(x, y, pulse, 0, 2*Math.PI);
+            ctx.fillStyle = 'rgba(239,68,68,0.2)'; ctx.fill();
+            ctx.beginPath(); ctx.arc(x, y, 12, 0, 2*Math.PI);
+            ctx.strokeStyle = '#ef4444'; ctx.lineWidth = 2; ctx.stroke();
+            ctx.beginPath(); ctx.arc(x, y, 6, 0, 2*Math.PI);
+            ctx.fillStyle = '#ef4444'; ctx.fill();
+            ctx.fillStyle = '#fff'; ctx.font = 'bold 12px monospace';
+            ctx.fillText(\`(\${copData.x.toFixed(1)}, \${copData.y.toFixed(1)}) cm\`, x + 16, y - 16);
+          } else if (isConnected) {
+            ctx.fillStyle = '#94a3b8';
+            ctx.font = '16px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText('Esperando peso en la tabla…', width/2, height/2);
+            ctx.textAlign = 'start';
+          }
+
+          animationRef.current = requestAnimationFrame(draw);
+        };
+
+        draw();
+        return () => { if (animationRef.current) cancelAnimationFrame(animationRef.current); };
+      }, [copData, copHistory, isConnected, totalWeight]);
+
+      const getConnectionStatusText = () => {
+        switch (connectionStatus) {
+          case 'connecting': return 'Buscando dispositivo…';
+          case 'pairing': return 'Emparejando…';
+          case 'discovering': return 'Descubriendo servicios…';
+          case 'subscribing': return 'Configurando notificaciones…';
+          case 'connected': return 'Conectado y recibiendo datos';
+          case 'error': return 'Error de conexión';
+          default: return 'No conectado';
+        }
+      };
+
+      // Modal de pacientes
+      const PatientModal = () => {
+        const [name, setName] = useState('');
+        const [age, setAge] = useState('');
+        const [gender, setGender] = useState('');
+        const [notes, setNotes] = useState('');
+        return (
+          <div className="fixed inset-0 modal-bg flex items-center justify-center z-50">
+            <div className="bg-slate-900 border border-slate-700 rounded-xl p-4 w-full max-w-lg shadow-xl">
+              <h3 className="text-xl font-semibold mb-3">👤 Gestión de Pacientes</h3>
+              {/* Selección */}
+              <div className="mb-3">
+                <label className="text-sm text-slate-300">Seleccionar paciente</label>
+                <select
+                  className="mt-1 w-full bg-slate-800 border border-slate-600 rounded px-2 py-2"
+                  value={currentPatient?.id || ''}
+                  onChange={(e)=>selectPatient(e.target.value)}
+                >
+                  <option value="">— Selecciona —</option>
+                  {patients.map(p => <option key={p.id} value={p.id}>{p.name} • {p.age} años</option>)}
+                </select>
+              </div>
+              <div className="border-t border-slate-700 my-3"></div>
+              {/* Nuevo */}
+              <h4 className="font-semibold mb-2">➕ Nuevo paciente</h4>
+              <div className="grid grid-cols-2 gap-2">
+                <input placeholder="Nombre" className="bg-slate-800 border border-slate-600 rounded px-2 py-2"
+                  value={name} onChange={e=>setName(e.target.value)} />
+                <input placeholder="Edad" className="bg-slate-800 border border-slate-600 rounded px-2 py-2"
+                  value={age} onChange={e=>setAge(e.target.value)} />
+                <input placeholder="Género (opcional)" className="bg-slate-800 border border-slate-600 rounded px-2 py-2 col-span-2"
+                  value={gender} onChange={e=>setGender(e.target.value)} />
+                <textarea placeholder="Notas (opcional)" className="bg-slate-800 border border-slate-600 rounded px-2 py-2 col-span-2"
+                  value={notes} onChange={e=>setNotes(e.target.value)} />
+              </div>
+              <div className="mt-3 flex gap-2">
+                <button
+                  onClick={()=>{
+                    if (!name || !age) { alert('Nombre y edad son obligatorios'); return; }
+                    createPatient({ name, age: Number(age), gender, notes });
+                  }}
+                  className="flex-1 bg-blue-600 hover:bg-blue-700 rounded px-3 py-2 font-semibold"
+                >Crear</button>
+                <button onClick={()=>setShowPatientModal(false)} className="px-3 py-2 rounded border border-slate-600">Cerrar</button>
+              </div>
+            </div>
+          </div>
+        );
+      };
+
+      const sway = calculateSway();
+
+      return (
+        <div className="p-4">
+          <div className="max-w-4xl mx-auto">
+            {/* Header */}
+            <div className="text-center mb-6">
+              <div className="flex items-center justify-center gap-3 mb-2">
+                <div className="w-8 h-8 rounded-full bg-blue-500 grid place-items-center">⚙️</div>
+                <h1 className="text-3xl font-bold">COP Monitor Pro</h1>
+              </div>
+              <p className="text-slate-300 text-sm">Centro de Presión — Wii Balance Board (Web Bluetooth)</p>
+            </div>
+
+            {/* Gestión de pacientes */}
+            <div className="bg-gradient-to-r from-purple-900/50 to-blue-900/50 backdrop-blur rounded-lg p-4 mb-4 border border-purple-600">
+              <div className="flex items-center justify-between mb-3">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 bg-purple-600 rounded-full grid place-items-center text-xl">
+                    {currentPatient ? (currentPatient.name[0] || '?').toUpperCase() : '?'}
+                  </div>
+                  <div>
+                    <p className="font-semibold">
+                      {currentPatient ? currentPatient.name : 'Sin paciente seleccionado'}
+                    </p>
+                    {currentPatient && (
+                      <p className="text-xs text-slate-300">
+                        {currentPatient.age} años • {(currentPatient.sessions?.length || 0)} sesiones
+                      </p>
+                    )}
+                  </div>
+                </div>
+                <button
+                  onClick={() => setShowPatientModal(true)}
+                  className="bg-purple-600 hover:bg-purple-700 px-4 py-2 rounded-lg font-semibold transition-colors text-sm"
+                >
+                  Gestionar Pacientes
+                </button>
+              </div>
+
+              {currentPatient && completedTests.length > 0 && (
+                <div className="flex gap-2">
+                  <button
+                    onClick={savePatientSession}
+                    className="flex-1 bg-green-600 hover:bg-green-700 px-4 py-2 rounded-lg font-semibold transition-colors text-sm"
+                  >
+                    💾 Guardar Sesión
+                  </button>
+                  <button
+                    onClick={generatePDFReport}
+                    className="flex-1 bg-blue-600 hover:bg-blue-700 px-4 py-2 rounded-lg font-semibold transition-colors text-sm"
+                  >
+                    📄 Generar Informe
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Alertas */}
+            {!bluetoothSupported && (
+              <div className="bg-red-900/50 border border-red-600 rounded-lg p-4 mb-4">
+                <p className="font-semibold mb-1">Bluetooth no soportado</p>
+                <p className="text-sm text-red-200">{errorMessage}</p>
+                <p className="text-xs text-red-300 mt-2">Recomendación: Chrome o Edge en Android/Windows/macOS.</p>
+              </div>
+            )}
+            {errorMessage && bluetoothSupported && (
+              <div className="bg-yellow-900/50 border border-yellow-600 rounded-lg p-4 mb-4">
+                <p className="font-semibold mb-1">Aviso</p>
+                <p className="text-sm text-yellow-200">{errorMessage}</p>
+              </div>
+            )}
+
+            {/* Estado de conexión */}
+            <div className="bg-slate-800/50 backdrop-blur rounded-lg p-4 mb-4 border border-slate-700">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-3">
+                  <div className="w-6 h-6 grid place-items-center">
+                    {connectionStatus === 'connecting' ? '🔄' : isConnected ? '📶' : '📡'}
+                  </div>
+                  <div>
+                    <p className="font-semibold">
+                      {isConnected ? (device?.name || 'Wii Balance Board') : 'No conectado'}
+                    </p>
+                    <p className="text-xs text-slate-400">{getConnectionStatusText()}</p>
+                  </div>
+                </div>
+                <div className="flex gap-2">
+                  {!isConnected ? (
+                    <button
+                      onClick={connectToWiiBoard}
+                      disabled={!bluetoothSupported || connectionStatus === 'connecting'}
+                      className="bg-blue-600 hover:bg-blue-700 disabled:bg-slate-600 disabled:cursor-not-allowed px-6 py-2 rounded-lg font-semibold"
+                    >
+                      🔗 {connectionStatus === 'connecting' ? 'Conectando…' : 'Conectar'}
+                    </button>
+                  ) : (
+                    <>
+                      <button onClick={calibrate} className="bg-purple-600 hover:bg-purple-700 px-4 py-2 rounded-lg font-semibold">
+                        {isCalibrated ? '✓ Calibrado' : 'Calibrar'}
+                      </button>
+                      <button onClick={disconnect} className="bg-red-600 hover:bg-red-700 px-6 py-2 rounded-lg font-semibold">
+                        ⏏️ Desconectar
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Canvas */}
+            <div className="bg-slate-800/50 backdrop-blur rounded-lg p-4 mb-4 border border-slate-700">
+              <h2 className="text-lg font-semibold mb-3 flex items-center gap-2">📍 Visualización del Centro de Presión</h2>
+              <canvas ref={canvasRef} width="400" height="470" className="w-full rounded border-2 border-slate-600"></canvas>
+            </div>
+
+            {/* Datos en tiempo real y controles */}
+            {isConnected && (
+              <>
+                <div className="grid grid-cols-2 gap-4 mb-4">
+                  <div className="bg-slate-800/50 backdrop-blur rounded-lg p-4 border border-slate-700">
+                    <p className="text-sm text-slate-400 mb-1">Peso Total</p>
+                    <p className="text-3xl font-bold text-green-400 num">{totalWeight.toFixed(1)} kg</p>
+                    <p className="text-xs text-slate-500 mt-1">{totalWeight < 1 ? 'Sin peso' : 'Medición activa'}</p>
+                  </div>
+                  <div className="bg-slate-800/50 backdrop-blur rounded-lg p-4 border border-slate-700">
+                    <p className="text-sm text-slate-400 mb-1">Coordenadas COP</p>
+                    <p className="text-lg num">X: {copData.x.toFixed(2)} cm</p>
+                    <p className="text-lg num">Y: {copData.y.toFixed(2)} cm</p>
+                  </div>
+                </div>
+
+                <div className="bg-slate-800/50 backdrop-blur rounded-lg p-4 mb-4 border border-slate-700">
+                  <h3 className="text-sm font-semibold mb-3 text-slate-300">Distribución de Peso (4 Sensores)</h3>
+                  <div className="grid grid-cols-2 gap-3">
+                    {[
+                      { label: 'Superior Izq', value: forceData.tl },
+                      { label: 'Superior Der', value: forceData.tr },
+                      { label: 'Inferior Izq', value: forceData.bl },
+                      { label: 'Inferior Der', value: forceData.br }
+                    ].map((s, i) => (
+                      <div key={i} className="bg-slate-700/50 rounded p-3">
+                        <p className="text-xs text-slate-400">{s.label}</p>
+                        <p className="text-xl font-bold num">{s.value.toFixed(1)} kg</p>
+                        <div className="w-full bg-slate-600 rounded-full h-2 mt-2">
+                          <div className="bg-blue-500 h-2 rounded-full transition-all duration-150" style={{ width: \`\${totalWeight > 0 ? (s.value/totalWeight)*100 : 0}%\` }}></div>
+                        </div>
+                        <p className="text-xs text-slate-500 mt-1">{totalWeight > 0 ? \`\${((s.value/totalWeight)*100).toFixed(1)}%\` : '0%'}</p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Métricas rápidas */}
+                {copHistory.length > 10 && (
+                  <div className="bg-slate-800/50 backdrop-blur rounded-lg p-4 mb-4 border border-slate-700">
+                    <h3 className="text-sm font-semibold mb-3 text-slate-300">Análisis de Balance</h3>
+                    <div className="grid grid-cols-3 gap-4">
+                      <div><p className="text-xs text-slate-400">Distancia Total</p><p className="text-2xl font-bold text-yellow-400 num">{sway.distance.toFixed(1)} cm</p></div>
+                      <div><p className="text-xs text-slate-400">Área Oscilación</p><p className="text-2xl font-bold text-yellow-400 num">{sway.area.toFixed(1)} cm²</p></div>
+                      <div><p className="text-xs text-slate-400">Velocidad Media</p><p className="text-2xl font-bold text-yellow-400 num">{sway.avgVelocity.toFixed(1)} cm/s</p></div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Controles de registro */}
+                <div className="flex flex-wrap gap-3 items-center">
+                  <button
+                    onClick={toggleRecording}
+                    className={\`flex-1 min-w-[200px] \${isRecording ? 'bg-red-600 hover:bg-red-700' : 'bg-green-600 hover:bg-green-700'} px-6 py-3 rounded-lg font-semibold\`}
+                  >
+                    {isRecording ? '⏹️ Detener Grabación' : '▶️ Iniciar Grabación'}
+                  </button>
+                  {recordingData.length > 0 && (
+                    <button onClick={exportData} className="bg-purple-600 hover:bg-purple-700 px-6 py-3 rounded-lg font-semibold">⬇️ Exportar CSV</button>
+                  )}
+                </div>
+
+                {/* Pruebas temporizadas */}
+                <div className="mt-4 bg-slate-800/50 backdrop-blur rounded-lg p-4 border border-slate-700">
+                  <h3 className="text-sm font-semibold mb-3 text-slate-300">🧪 Pruebas estandarizadas (30–60s)</h3>
+                  <div className="flex items-center gap-3 mb-3">
+                    <label className="text-sm">Duración (s):</label>
+                    <input type="number" min="10" max="120" value={testDuration}
+                      onChange={e=>setTestDuration(Math.max(10, Math.min(120, Number(e.target.value)||30)))}
+                      className="w-24 bg-slate-800 border border-slate-600 rounded px-2 py-1 num" />
+                    {testMode && <span className="text-sm">⏳ Restante: <b>{testTimeRemaining}</b>s</span>}
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button onClick={()=>startTest('eyes-open')} disabled={!!testMode} className="bg-blue-600 hover:bg-blue-700 disabled:bg-slate-700 px-4 py-2 rounded font-semibold">👁️ Ojos Abiertos</button>
+                    <button onClick={()=>startTest('eyes-closed')} disabled={!!testMode} className="bg-blue-600 hover:bg-blue-700 disabled:bg-slate-700 px-4 py-2 rounded font-semibold">🙈 Ojos Cerrados</button>
+                    {testMode && <button onClick={cancelTest} className="bg-red-600 hover:bg-red-700 px-4 py-2 rounded font-semibold">Cancelar</button>}
+                  </div>
+                </div>
+              </>
+            )}
+
+            {/* Instrucciones cuando no hay conexión */}
+            {!isConnected && (
+              <div className="bg-slate-800/50 backdrop-blur rounded-lg p-6 border border-slate-700">
+                <h3 className="text-lg font-semibold mb-4 flex items-center gap-2">ℹ️ Instrucciones</h3>
+                <ol className="list-decimal ml-6 space-y-2 text-slate-300 text-sm">
+                  <li>Coloca 4 pilas AA en la Wii Balance Board.</li>
+                  <li>Presiona el botón rojo <b>SYNC</b> en el compartimento de baterías hasta que la luz parpadee.</li>
+                  <li>Haz clic en <b>Conectar</b> arriba y elige <i>Nintendo RVL-WBC-01</i> (si aparece).</li>
+                  <li>Tras conectar: pulsa <b>Calibrar</b> con la tabla vacía y luego sube a la tabla.</li>
+                  <li>Usa <b>Iniciar Grabación</b> para capturar datos y <b>Exportar CSV</b> para analizarlos.</li>
+                </ol>
+                <p className="text-xs text-yellow-300 mt-4">
+                  Nota: Web Bluetooth solo funciona con dispositivos BLE. La Wii Balance Board original usa Bluetooth Classic;
+                  esta app se ofrece con fines demostrativos y puede no conectar con hardware original sin adaptadores específicos.
+                </p>
+              </div>
+            )}
+
+            {/* Resultados de pruebas */}
+            {showAnalysis && completedTests.length > 0 && (
+              <div className="mt-6 bg-slate-800/30 backdrop-blur rounded-lg p-4 border border-slate-700">
+                <h3 className="text-lg font-semibold mb-3">Resultados recientes</h3>
+                <div className="grid gap-3">
+                  {completedTests.map((t, idx) => (
+                    <div key={idx} className="rounded border p-3"
+                      style={{ borderColor: t.risk.color === 'green' ? '#10b981' : t.risk.color === 'yellow' ? '#eab308' : t.risk.color === 'orange' ? '#f97316' : '#ef4444' }}>
+                      <div className="flex items-center justify-between">
+                        <div className="font-semibold">{t.type === 'eyes-open' ? '👁️ Ojos Abiertos' : '🙈 Ojos Cerrados'}</div>
+                        <div className="text-sm text-slate-300">{new Date(t.timestamp).toLocaleString('es-ES')}</div>
+                      </div>
+                      <div className="mt-1 text-2xl font-bold">
+                        {t.risk.score}/100 — {t.risk.classification}
+                      </div>
+                      <div className="text-sm text-slate-300 mt-1">{t.risk.recommendation}</div>
+                      <div className="grid grid-cols-3 gap-3 mt-3 text-sm">
+                        <div>Distancia: <b className="num">{t.metrics.totalDistance.toFixed(1)} cm</b></div>
+                        <div>Área 95%: <b className="num">{t.metrics.area95.toFixed(2)} cm²</b></div>
+                        <div>Velocidad: <b className="num">{t.metrics.avgVelocity.toFixed(2)} cm/s</b></div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Footer */}
+            <div className="mt-8 text-center text-sm text-slate-400">
+              <p>COP Monitor Pro v2.0 — Screening de estabilidad postural</p>
+              <p className="text-xs mt-1">🔬 Basado en literatura académica • 📊 Métricas avanzadas • 🏥 Para uso profesional</p>
+            </div>
+          </div>
+
+          {showPatientModal && <PatientModal />}
+        </div>
+      );
+    }
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<WiiBalanceBoardApp />);
+  </script>
+</body>
+</html>
